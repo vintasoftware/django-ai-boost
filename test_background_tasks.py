@@ -15,10 +15,12 @@ import pytest
 
 from django_ai_boost.background_tasks import (
     _find_candidate_modules_via_ast,
+    _sanitize_url,
     get_task_result,
     list_task_backends,
     list_tasks,
     supports_background_tasks,
+    supports_celery,
 )
 
 
@@ -94,6 +96,17 @@ def _install_fake_django_tasks(
 
     monkeypatch.setitem(sys.modules, "django.tasks", tasks_mod)
     monkeypatch.setitem(sys.modules, "django.tasks.exceptions", exc_mod)
+    monkeypatch.setattr(django, "VERSION", (6, 0, 0, "final", 0))
+    orig_find_spec = importlib.util.find_spec
+    monkeypatch.setattr(
+        importlib.util,
+        "find_spec",
+        lambda name, *args, **kwargs: (
+            object()
+            if name == "django.tasks"
+            else orig_find_spec(name, *args, **kwargs)
+        ),
+    )
     return FakeTask
 
 
@@ -326,3 +339,247 @@ async def test_list_tasks_discovers_subclasses_and_deduplicates(
     assert by_name["sync_data"]["is_async"] is True
     assert by_name["sync_data"]["task_class"].endswith("CustomTask")
     assert by_name["sync_data"]["extra_attributes"] == {"retry_limit": 5}
+
+
+def _install_fake_celery(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    broker_url: str = "redis://:secret@localhost:6379/0",
+    result_backend: str | None = "redis://user:pass@localhost:6379/1",
+    tasks: dict[str, Any] | None = None,
+    results: dict[str, Any] | None = None,
+) -> type:
+    """Install a lightweight fake celery package in sys.modules for unit testing."""
+
+    class FakeCeleryTask:
+        name = ""
+        queue = None
+        max_retries = 3
+        default_retry_delay = 180
+        rate_limit = None
+        ignore_result = False
+        acks_late = False
+        time_limit = None
+        soft_time_limit = None
+        bind = False
+
+        def run(self, *args: Any, **kwargs: Any) -> Any:
+            return None
+
+    class FakeCeleryApp:
+        def __init__(self) -> None:
+            self.main = "testproject"
+            self.tasks = tasks or {}
+            self.conf = SimpleNamespace(
+                broker_url=broker_url,
+                result_backend=result_backend,
+                task_default_queue="celery",
+                task_always_eager=True,
+                task_routes={"billing.*": {"queue": "billing"}},
+            )
+
+    fake_app = FakeCeleryApp()
+
+    class FakeAsyncResult:
+        def __init__(self, result_id: str, app: Any = None) -> None:
+            self.id = result_id
+            data = (results or {}).get(result_id)
+            if data is None:
+                self.status = "PENDING"
+                self._ready = False
+                self._successful = False
+                self._failed = False
+                self.result = None
+                self.traceback = None
+                self.date_done = None
+                self.worker = None
+                self.name = None
+            else:
+                self.status = data["status"]
+                self._ready = data["ready"]
+                self._successful = data["successful"]
+                self._failed = data["failed"]
+                self.result = data.get("result")
+                self.traceback = data.get("traceback")
+                self.date_done = data.get("date_done")
+                self.worker = data.get("worker")
+                self.name = data.get("name")
+
+        def ready(self) -> bool:
+            return self._ready
+
+        def successful(self) -> bool:
+            return self._successful
+
+        def failed(self) -> bool:
+            return self._failed
+
+    celery_mod = ModuleType("celery")
+    celery_mod.Celery = FakeCeleryApp
+    celery_mod.Task = FakeCeleryTask
+    celery_mod.current_app = fake_app
+
+    app_mod = ModuleType("celery.app")
+    app_task_mod = ModuleType("celery.app.task")
+    app_task_mod.Task = FakeCeleryTask
+
+    result_mod = ModuleType("celery.result")
+    result_mod.AsyncResult = FakeAsyncResult
+
+    monkeypatch.setitem(sys.modules, "celery", celery_mod)
+    monkeypatch.setitem(sys.modules, "celery.app", app_mod)
+    monkeypatch.setitem(sys.modules, "celery.app.task", app_task_mod)
+    monkeypatch.setitem(sys.modules, "celery.result", result_mod)
+    return FakeCeleryTask
+
+
+def test_sanitize_url_masks_passwords() -> None:
+    assert (
+        _sanitize_url("redis://:s3cr3t@localhost:6379/0")
+        == "redis://:***@localhost:6379/0"
+    )
+    assert (
+        _sanitize_url("amqp://myuser:mypass@rabbit.internal:5672//")
+        == "amqp://myuser:***@rabbit.internal:5672//"
+    )
+    assert _sanitize_url("redis://localhost:6379/0") == "redis://localhost:6379/0"
+    assert _sanitize_url(None) is None
+
+
+def test_supports_celery_detection(monkeypatch: pytest.MonkeyPatch) -> None:
+    _install_fake_celery(monkeypatch)
+    monkeypatch.setattr(
+        importlib.util, "find_spec", lambda name: object() if name == "celery" else None
+    )
+    assert supports_celery() is True
+
+    monkeypatch.delitem(sys.modules, "celery", raising=False)
+    monkeypatch.setattr(importlib.util, "find_spec", lambda name: None)
+    assert supports_celery() is False
+
+
+@pytest.mark.asyncio
+async def test_list_task_backends_celery_redacts_credentials(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _install_fake_celery(monkeypatch)
+    monkeypatch.setattr(
+        importlib.util, "find_spec", lambda name: object() if name == "celery" else None
+    )
+    monkeypatch.setattr(django, "VERSION", (5, 2, 7, "final", 0))
+
+    result = await list_task_backends()
+    assert result["default_backend"] == "celery"
+    assert result["total_count"] == 1
+    celery_backend = result["backends"][0]
+    assert celery_backend["framework"] == "celery"
+    assert celery_backend["broker_url"] == "redis://:***@localhost:6379/0"
+    assert celery_backend["result_backend"] == "redis://user:***@localhost:6379/1"
+    assert celery_backend["capabilities"]["supports_get_result"] is True
+
+
+@pytest.mark.asyncio
+async def test_get_task_result_celery_states(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _install_fake_celery(
+        monkeypatch,
+        results={
+            "ok-1": {
+                "status": "SUCCESS",
+                "ready": True,
+                "successful": True,
+                "failed": False,
+                "result": {"count": 42},
+                "worker": "celery@node1",
+                "name": "blog.tasks.recount",
+            },
+            "fail-1": {
+                "status": "FAILURE",
+                "ready": True,
+                "successful": False,
+                "failed": True,
+                "result": ValueError("bad input"),
+                "traceback": "Traceback...",
+            },
+        },
+    )
+    monkeypatch.setattr(
+        importlib.util, "find_spec", lambda name: object() if name == "celery" else None
+    )
+    monkeypatch.setattr(django, "VERSION", (5, 2, 7, "final", 0))
+
+    ok = await get_task_result("ok-1", backend="celery")
+    assert ok["framework"] == "celery"
+    assert ok["status"] == "SUCCESS"
+    assert ok["is_finished"] is True
+    assert ok["return_value"] == {"count": 42}
+
+    failed = await get_task_result("fail-1", backend="celery")
+    assert failed["status"] == "FAILURE"
+    assert failed["errors"][0]["exception_class"] == "ValueError"
+    assert "return_value" not in failed
+
+    pending = await get_task_result("pending-1", backend="celery")
+    assert pending["status"] == "PENDING"
+    assert pending["is_finished"] is False
+
+
+@pytest.mark.asyncio
+async def test_list_tasks_celery_discovers_registry_and_ast_subclasses(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    FakeCeleryTask = _install_fake_celery(monkeypatch)
+    monkeypatch.setattr(
+        importlib.util, "find_spec", lambda name: object() if name == "celery" else None
+    )
+    monkeypatch.setattr(django, "VERSION", (5, 2, 7, "final", 0))
+
+    def process_order(order_id: int) -> str:
+        """Process an order."""
+        return str(order_id)
+
+    process_order.__module__ = "blog.tasks"
+    celery_task = FakeCeleryTask()
+    celery_task.name = "blog.tasks.process_order"
+    celery_task.queue = "orders"
+    celery_task.max_retries = 5
+    celery_task.__wrapped__ = process_order
+
+    from celery import current_app
+
+    current_app.tasks = {
+        "celery.backend_cleanup": FakeCeleryTask(),
+        "blog.tasks.process_order": celery_task,
+    }
+    current_app.tasks["celery.backend_cleanup"].name = "celery.backend_cleanup"
+
+    result = await list_tasks(app_labels=["blog"])
+    assert result["total_count"] == 1
+    entry = result["tasks"][0]
+    assert entry["framework"] == "celery"
+    assert entry["name"] == "blog.tasks.process_order"
+    assert entry["queue_name"] == "orders"
+    assert entry["celery_options"]["max_retries"] == 5
+
+    # Verify AST propagation also traces Celery Task subclasses across files
+    app_dir = tmp_path / "shop"
+    app_dir.mkdir()
+    (app_dir / "__init__.py").write_text("", encoding="utf-8")
+    (app_dir / "base.py").write_text(
+        "from celery import Task\nclass BaseShopTask(Task):\n    pass\n",
+        encoding="utf-8",
+    )
+    (app_dir / "jobs.py").write_text(
+        "from shop.base import BaseShopTask\nclass InvoiceJob(BaseShopTask):\n    pass\n",
+        encoding="utf-8",
+    )
+    candidates = _find_candidate_modules_via_ast(
+        [SimpleNamespace(name="shop", label="shop", path=str(app_dir))],
+        seed_task_classes={("celery", "Task"), ("celery.app.task", "Task")},
+        seed_task_factories={("celery", "shared_task"), ("celery", "task")},
+        seed_modules={"celery", "celery.app.task"},
+    )
+    assert "shop.base" in candidates
+    assert "shop.jobs" in candidates
