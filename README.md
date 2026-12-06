@@ -37,6 +37,7 @@ A Model Context Protocol (MCP) server for developing Django applications, inspir
 - **Database Introspection**: View schema, migrations, and relationships
 - **Configuration Access**: Query Django settings with dot notation
 - **Log Reading**: Access recent application logs with filtering
+- **Background Tasks Introspection**: Inspect Django 6.0+ `django.tasks` and Celery backends, tasks, and results
 - **Production-Ready Authentication**: Bearer token authentication for secure deployments
 - **Read-Only**: All tools are safe, read-only operations
 - **Fast**: Built on [FastMCP](https://gofastmcp.com/) for efficient async operations
@@ -495,6 +496,24 @@ Read recent lines from file-based log handlers configured in `LOGGING.handlers`.
 > }
 > ```
 
+### 13. `list_task_backends` *(Django 6.0+ / Celery)*
+List all configured background task backends (Django 6.x `TASKS` and/or Celery), their queues, `task_class`, options, and capability flags (`supports_defer`, `supports_async_task`, `supports_get_result`, `supports_priority`), with any embedded broker/result credentials redacted. Only registered when running on Django 6.0+ or when Celery is configured.
+
+### 14. `list_tasks` *(Django 6.0+ / Celery)*
+Discover background tasks across installed Django apps for both Django 6.x (`@task` / `Task` subclasses) and Celery (`@shared_task` / `@app.task` / `celery.Task` subclasses). Only registered when running on Django 6.0+ or when Celery is configured.
+
+**Arguments:**
+- `app_labels`: Optional list of app labels to filter (e.g., `["blog", "billing"]`)
+- `include_django_apps`: Include built-in `django.*` / `celery.*` internals when `true` (default: `false`)
+- `scan_all_modules`: Recursively scan app directories using AST subclass/wrapper propagation to discover tasks defined outside `tasks.py` (default: `false`)
+
+### 15. `get_task_result` *(Django 6.0+ / Celery)*
+Retrieve a task result by ID from a configured Django 6.x `TASKS` backend (`supports_get_result=True`) or Celery's `result_backend`. Only registered when running on Django 6.0+ or when Celery is configured.
+
+**Arguments:**
+- `result_id`: Unique task result identifier
+- `backend`: Task backend alias from `settings.TASKS` or `"celery"` (default: `"default"`)
+
 
 ### Prompts
 
@@ -539,6 +558,9 @@ Once configured, you can ask your AI assistant questions like:
 - "Get the 10 most recent posts ordered by creation date"
 - "Find all featured posts in the blog"
 - "Show me recent error logs"
+- "What background task backends are configured in this project?"
+- "List all background tasks in the billing app"
+- "Check the status and result of background task `<result_id>`"
 
 **Using Prompts:**
 - "Use the search_django_docs prompt for 'models'" - Get help finding Django model documentation

@@ -5,6 +5,7 @@ These exercise the registration layer through FastMCP's public in-memory
 client API rather than calling the underlying Python functions directly.
 """
 
+import django
 import pytest
 from fastmcp import Client, FastMCP
 
@@ -25,6 +26,12 @@ EXPECTED_TOOLS = {
     "read_recent_logs",
 }
 
+BACKGROUND_TASK_TOOL_NAMES = {
+    "list_task_backends",
+    "list_tasks",
+    "get_task_result",
+}
+
 
 @pytest.mark.asyncio
 async def test_all_tools_are_registered() -> None:
@@ -35,8 +42,36 @@ async def test_all_tools_are_registered() -> None:
         tools = await client.list_tools()
 
     registered = {tool.name for tool in tools}
-    assert EXPECTED_TOOLS <= registered
-    assert len(registered) == len(EXPECTED_TOOLS)
+    expected = (
+        EXPECTED_TOOLS | BACKGROUND_TASK_TOOL_NAMES
+        if django.VERSION >= (6, 0)
+        else EXPECTED_TOOLS
+    )
+    assert expected <= registered
+    assert len(registered) == len(expected)
+
+
+@pytest.mark.asyncio
+async def test_background_task_tools_version_gated(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        "django_ai_boost.server_fastmcp.supports_background_tasks", lambda: False
+    )
+    mcp_off = FastMCP("test-server-off")
+    register_tools(mcp_off)
+    async with Client(mcp_off) as client:
+        off_names = {tool.name for tool in await client.list_tools()}
+    assert off_names.isdisjoint(BACKGROUND_TASK_TOOL_NAMES)
+
+    monkeypatch.setattr(
+        "django_ai_boost.server_fastmcp.supports_background_tasks", lambda: True
+    )
+    mcp_on = FastMCP("test-server-on")
+    register_tools(mcp_on)
+    async with Client(mcp_on) as client:
+        on_names = {tool.name for tool in await client.list_tools()}
+    assert BACKGROUND_TASK_TOOL_NAMES <= on_names
 
 
 @pytest.mark.asyncio

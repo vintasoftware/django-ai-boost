@@ -16,6 +16,13 @@ from django.db import connection
 from django.urls import get_resolver
 from fastmcp import FastMCP
 
+from django_ai_boost.background_tasks import (
+    get_task_result,
+    list_task_backends,
+    list_tasks,
+    supports_background_tasks,
+)
+
 logger = logging.getLogger(__name__)
 
 
@@ -802,7 +809,12 @@ async def read_recent_logs(
         logs: list[dict[str, Any]] = []
 
         for name, error_msg in sorted(path_errors.items()):
-            logs.append({"handler": name, "error": f"Error resolving log file path: {error_msg}"})
+            logs.append(
+                {
+                    "handler": name,
+                    "error": f"Error resolving log file path: {error_msg}",
+                }
+            )
 
         for name, file_path in sorted(target_handlers.items()):
             log_result: dict[str, Any] = {
@@ -899,6 +911,12 @@ TOOLS = [
     read_recent_logs,
 ]
 
+BACKGROUND_TASK_TOOLS = [
+    list_task_backends,
+    list_tasks,
+    get_task_result,
+]
+
 PROMPTS = [
     search_django_docs,
 ]
@@ -910,6 +928,10 @@ def register_tools(mcp_server: FastMCP) -> None:
     """
     for fn in TOOLS:
         mcp_server.tool()(fn)
+
+    if supports_background_tasks():
+        for fn in BACKGROUND_TASK_TOOLS:
+            mcp_server.tool()(fn)
 
     for fn in PROMPTS:
         mcp_server.prompt()(fn)
