@@ -495,6 +495,24 @@ Read recent lines from file-based log handlers configured in `LOGGING.handlers`.
 > }
 > ```
 
+### 13. `list_task_backends` *(Django 6.0+)*
+List all configured Django 6.x `TASKS` backends, their queues, `task_class`, options, and capability flags (`supports_defer`, `supports_async_task`, `supports_get_result`, `supports_priority`). Only registered when running on Django 6.0 or higher.
+
+### 14. `list_tasks` *(Django 6.0+)*
+Discover `@task`-decorated `Task` instances (including custom `Task` subclasses) across installed Django apps. Only registered when running on Django 6.0 or higher.
+
+**Arguments:**
+- `app_labels`: Optional list of app labels to filter (e.g., `["blog", "billing"]`)
+- `include_django_apps`: Include built-in `django.*` apps when `true` (default: `false`)
+- `scan_all_modules`: Recursively scan app directories using AST subclass/wrapper propagation to discover tasks defined outside `tasks.py` (default: `false`)
+
+### 15. `get_task_result` *(Django 6.0+)*
+Retrieve a `TaskResult` by ID from a configured task backend (when `supports_get_result=True`). Only registered when running on Django 6.0 or higher.
+
+**Arguments:**
+- `result_id`: Unique task result identifier
+- `backend`: Task backend alias from `settings.TASKS` (default: `"default"`)
+
 
 ### Prompts
 
